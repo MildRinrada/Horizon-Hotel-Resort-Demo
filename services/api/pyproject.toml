@@ -1,0 +1,12 @@
+[project]
+name = "horizon-demo-api"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = ["fastapi>=0.115", "uvicorn[standard]>=0.30", "tzdata", "pyyaml"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx", "openapi-spec-validator"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

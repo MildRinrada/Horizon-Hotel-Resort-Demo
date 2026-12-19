@@ -1,0 +1,32 @@
+{
+  "name": "@horizon-demo/web",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node scripts/run-next.mjs dev -p 3200",
+    "build": "node scripts/run-next.mjs build",
+    "start": "node scripts/run-next.mjs start -p 3200",
+    "lint": "eslint",
+    "gen:api": "openapi-typescript ../../api/openapi.yaml -o ../../packages/api-client/schema.d.ts",
+    "typecheck": "node scripts/run-next.mjs typegen && tsc --noEmit"
+  },
+  "dependencies": {
+    "lucide-react": "^1.93.0",
+    "next": "16.5.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@next/swc-wasm-nodejs": "^16.5.2",
+    "@tailwindcss/postcss": "^4.3.3",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^10",
+    "eslint-config-next": "16.5.2",
+    "openapi-typescript": "^7.13.0",
+    "postcss": "^8.5.35",
+    "tailwindcss": "4.3.3",
+    "typescript": "^5"
+  }
+}

@@ -1,0 +1,39 @@
+# ── ภาพต้นแบบที่สร้างด้วย AI: ห้ามอัปขึ้น git (คำสั่งของเจ้าของโปรเจกต์) ──
+/ไฟลที่เจน แล้วอยากให้ใช้ ห้ามอัปขึ้น git/
+/ภาพเจนสำรอง อาจไม่ได้ใช้ ห้ามอัปขึ้ร git/
+# ไฟล์ต้นฉบับขนาดใหญ่ที่รากโปรเจกต์ (เว็บใช้ไฟล์ที่ optimize แล้วใน apps/web/public/)
+/logo ที่เจน.png
+/แบนเนอร์หน้าแรก.png
+
+# secrets
+.env
+.env.*
+!.env.example
+
+# node / next
+node_modules/
+.next/
+out/
+dist/
+coverage/
+*.tsbuildinfo
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# test artefacts
+playwright-report/
+test-results/
+.lighthouseci/

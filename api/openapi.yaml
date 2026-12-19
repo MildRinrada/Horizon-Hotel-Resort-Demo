@@ -1,0 +1,1269 @@
+openapi: 3.1.0
+info:
+  title: Horizon Hotel & Resort Demo API
+  version: 1.0.0-demo
+  description: |
+    Portfolio demo of a made-up hotel. No real bookings, payments or channel connections.
+    Source of truth for the API: the web app's types are generated from this file.
+    Conventions: snake_case, money as {amount_minor, currency} in satang,
+    dates YYYY-MM-DD in hotel time and [check_in, check_out), timestamps ISO 8601 UTC,
+    errors as RFC 9457 Problem Details with a `code`, Idempotency-Key on state/money changes.
+servers:
+  - url: /v1
+tags:
+  - name: public
+  - name: booking
+  - name: admin
+  - name: demo
+    description: Demo helpers (test-mode payment, the demo guide, simulations). Nothing here moves money.
+
+paths:
+  /property:
+    get:
+      tags: [public]
+      summary: Property profile, contact, policies, theme
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Property" } } } }
+
+  /room-types:
+    get:
+      tags: [public]
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/RoomType" } } } }
+
+  /room-types/{slug}:
+    get:
+      tags: [public]
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RoomType" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /calendar:
+    get:
+      tags: [public]
+      summary: Lowest total-per-night and status per day (search bar + [D-ROOM] calendar)
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+        - { name: adults, in: query, schema: { type: integer, minimum: 1, default: 2 } }
+        - { name: room_type, in: query, schema: { type: string }, description: "Room type slug; omit for whole property" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [currency, days]
+                properties:
+                  currency: { type: string, example: THB }
+                  days:
+                    type: array
+                    items:
+                      type: object
+                      required: [date, status]
+                      properties:
+                        date: { type: string, format: date }
+                        status: { type: string, enum: [available, sold_out, closed, cta, ctd] }
+                        lowest_nightly_minor: { type: [integer, "null"], description: "Incl. taxes and service" }
+                        reason: { type: [string, "null"], description: "Human-readable reason for a greyed-out day" }
+                        available_units: { type: [integer, "null"], description: Only when room_type is given }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /availability:
+    get:
+      tags: [booking]
+      summary: Offers (room type x rate plan) for a stay, priced by the engine
+      description: "Guests are spread over the rooms (ceil per room) for the occupancy check."
+      parameters:
+        - { name: check_in, in: query, required: true, schema: { type: string, format: date } }
+        - { name: check_out, in: query, required: true, schema: { type: string, format: date } }
+        - { name: adults, in: query, required: true, schema: { type: integer, minimum: 1, maximum: 10 } }
+        - { name: children, in: query, schema: { type: integer, minimum: 0, maximum: 10, default: 0 } }
+        - { name: rooms, in: query, schema: { type: integer, minimum: 1, maximum: 4, default: 1 } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AvailabilityResponse" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /extras:
+    get:
+      tags: [booking]
+      summary: Optional extras for an offer, priced for the stay (step 2, skippable)
+      parameters: [{ name: offer_id, in: query, required: true, schema: { type: string, maxLength: 120 } }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Extra" } } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /quotes:
+    post:
+      tags: [booking]
+      summary: "Snapshot a price for 30 minutes"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [offer_id]
+              properties:
+                offer_id: { type: string, maxLength: 120 }
+                extras: { type: array, maxItems: 10, items: { type: string } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Quote" } } } }
+        "409": { description: "ROOM_SOLD_OUT", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+
+  /holds:
+    post:
+      tags: [booking]
+      summary: Hold inventory atomically for 15 minutes
+      description: "Re-prices the stay first: a changed price answers QUOTE_EXPIRED, never another amount."
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [quote_id], properties: { quote_id: { type: string, maxLength: 64 } } } } }
+      responses:
+        "201": { description: Held, content: { application/json: { schema: { $ref: "#/components/schemas/Hold" } } } }
+        "409": { description: "ROOM_SOLD_OUT or QUOTE_EXPIRED", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+  /holds/{id}:
+    get:
+      tags: [booking]
+      summary: A hold and its quote (the id is an unguessable capability, like a cart id)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Hold" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [booking]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Released (no-op once booked or expired) } }
+
+  /bookings:
+    post:
+      tags: [booking]
+      summary: Turn a hold into a booking waiting for payment
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hold_id, guest, payment_method, accept_policy]
+              properties:
+                hold_id: { type: string, maxLength: 64 }
+                guest: { $ref: "#/components/schemas/GuestInput" }
+                special_requests:
+                  type: object
+                  properties:
+                    options: { type: array, items: { type: string, enum: [late_arrival, early_check_in, high_floor, twin_beds, baby_cot, celebration] } }
+                    note: { type: string, maxLength: 500, description: "Guest text: shown to staff as data, never run as instructions" }
+                payment_method: { type: string, enum: [promptpay, card] }
+                accept_policy: { type: boolean, const: true }
+      responses:
+        "201": { description: "pending_payment, with access_token for the magic link", content: { application/json: { schema: { $ref: "#/components/schemas/Booking" } } } }
+        "409": { description: "HOLD_EXPIRED", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /bookings/{code}:
+    get:
+      tags: [booking]
+      summary: View a booking (code + email, or magic-link token) (OWASP API1)
+      description: "Opening with the email also returns access_token, used by the manage page for the steps after."
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string } }
+        - { name: email, in: query, schema: { type: string, maxLength: 254 } }
+        - { name: token, in: query, schema: { type: string, maxLength: 64 } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Booking" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /bookings/{code}/cancellation-quote:
+    get:
+      tags: [booking]
+      summary: How much is refunded if cancelled now (G3)
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string } }
+        - { name: token, in: query, required: true, schema: { type: string, maxLength: 64 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [penalty, refund, can_cancel]
+                properties:
+                  penalty: { $ref: "#/components/schemas/Money" }
+                  refund: { $ref: "#/components/schemas/Money" }
+                  valid_until: { type: [string, "null"], format: date-time }
+                  next_change: { type: [string, "null"], format: date-time }
+                  can_cancel: { type: boolean }
+                  blocked_reason: { type: [string, "null"], enum: [channel, status, arrived, sample, null] }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /bookings/{code}/cancel:
+    post:
+      tags: [booking]
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [token], properties: { token: { type: string, maxLength: 64 } } } } }
+      responses:
+        "200": { description: Cancelled, content: { application/json: { schema: { $ref: "#/components/schemas/Booking" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /reviews:
+    get:
+      tags: [public]
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [summary, items]
+                properties:
+                  summary:
+                    type: object
+                    required: [average, count, all_samples]
+                    properties:
+                      average: { type: [number, "null"], description: "Computed from items; never typed in by hand" }
+                      count: { type: integer }
+                      all_samples: { type: boolean }
+                  items: { type: array, items: { $ref: "#/components/schemas/Review" } }
+
+  /offers:
+    get:
+      tags: [public]
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      responses:
+        "200":
+          description: Offers valid today (property time)
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ContentOffer" } } } }
+  /offers/{slug}:
+    get:
+      tags: [public]
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ContentOffer" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /venues:
+    get:
+      tags: [public]
+      summary: Restaurants and bars
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Venue" } } } } }
+  /experiences:
+    get:
+      tags: [public]
+      summary: Spa, activities and tours
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Experience" } } } } }
+  /faqs:
+    get:
+      tags: [public]
+      parameters:
+        - { name: category, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Faq" } } } } }
+  /gallery:
+    get:
+      tags: [public]
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Media" } } } } }
+
+  # ---------------------------------------------------------------- admin
+  # Show mode: no sign-in, read-only over generated data; previews and simulations save nothing.
+  /admin/dashboard:
+    get:
+      tags: [admin]
+      summary: Today's numbers, lists, 30-night forecast, needs-attention and activity
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AdminDashboard" } } } }
+  /admin/ari:
+    get:
+      tags: [admin]
+      summary: Rates, availability and restrictions grid; at most 31 days, from today on
+      parameters:
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+        - { name: from, in: query, schema: { type: string, format: date }, description: Defaults to today }
+        - { name: to, in: query, schema: { type: string, format: date }, description: "Exclusive; defaults to from + 14" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AriGrid" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /admin/ari/preview:
+    post:
+      tags: [admin]
+      summary: '"Preview changes: N cells will change", counted against the live grid; saves nothing'
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/AriBulkEdit" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AriPreview" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /admin/bookings:
+    get:
+      tags: [admin]
+      parameters:
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+        - { name: view, in: query, schema: { type: string, enum: [all, arrivals, departures, in_house], default: all } }
+        - { name: preset, in: query, schema: { type: string, enum: [arriving_week, pending_payment, cancelled] }, description: Saved views }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/BookingStatus" } }
+        - { name: channel, in: query, schema: { $ref: "#/components/schemas/ChannelKey" } }
+        - { name: room_type, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date }, description: "Stays that touch [from, to]" }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: q, in: query, schema: { type: string, maxLength: 80 }, description: "Code, guest name or email" }
+        - { name: sort, in: query, schema: { type: string, enum: [check_in, -check_in, check_out, -check_out, booked_at, -booked_at, total, -total], default: check_in } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 5, maximum: 50, default: 10 } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AdminBookingPage" } } } }
+  /admin/bookings/{code}:
+    get:
+      tags: [admin]
+      parameters:
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+        - { name: code, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AdminBookingDetail" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/tape-chart:
+    get:
+      tags: [admin]
+      parameters:
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date }, description: "Exclusive; at most 31 days" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/TapeChart" } } } }
+  /admin/tape-chart/suggest:
+    post:
+      tags: [admin]
+      summary: Suggest room moves that lengthen the longest free slot; a person confirms
+      parameters: [{ $ref: "#/components/parameters/AcceptLanguage" }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/DateRange" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RoomMoveSuggestions" } } } }
+  /admin/channels:
+    get:
+      tags: [admin]
+      summary: Connection cards; OTA connections are simulated
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ChannelStatus" } } } }
+  /admin/channel/sync-jobs:
+    get:
+      tags: [admin]
+      parameters:
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+        - { name: kind, in: query, schema: { type: string, enum: [availability, rate, reservation] } }
+        - { name: status, in: query, schema: { type: string, enum: [success, failed] } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 5, maximum: 50, default: 8 } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SyncJobPage" } } } }
+  /admin/channel/sync-jobs/{id}/retry:
+    post:
+      tags: [admin]
+      summary: Show mode returns the simulated outcome of the next attempt and saves nothing
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: Simulated retry
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, attempts, latency_ms, saved]
+                properties:
+                  id: { type: string }
+                  status: { type: string, enum: [success, failed] }
+                  attempts: { type: integer }
+                  latency_ms: { type: integer }
+                  saved: { type: boolean }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  # ---------------------------------------------------------------- demo
+  /demo/simulate/ota-booking:
+    post:
+      tags: [demo]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel, room_type, check_in, check_out]
+              properties:
+                channel: { type: string, enum: [booking_com, agoda, expedia] }
+                room_type: { type: string }
+                check_in: { type: string, format: date }
+                check_out: { type: string, format: date }
+      responses:
+        "200":
+          description: "What the engine would do; nothing is saved"
+          content: { application/json: { schema: { $ref: "#/components/schemas/OtaSimulation" } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /demo/simulate/race:
+    post:
+      tags: [demo]
+      summary: Fire N concurrent bookings for the last unit; exactly one must succeed
+      requestBody: { content: { application/json: { schema: { type: object, properties: { attempts: { type: integer, minimum: 2, maximum: 50, default: 50 } } } } } }
+      responses:
+        "200":
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [attempts, confirmed, sold_out, overbookings, duration_ms]
+                properties:
+                  attempts: { type: integer }
+                  confirmed: { type: integer }
+                  sold_out: { type: integer }
+                  overbookings: { type: integer }
+                  duration_ms: { type: number }
+  /demo/payments/{code}:
+    post:
+      tags: [demo]
+      summary: "Test-mode payment result for a booking: no money, no card data"
+      description: "A failed payment keeps the booking pending_payment with payment_status failed, so the guest can try again until the hold ends."
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, outcome]
+              properties:
+                token: { type: string, maxLength: 64 }
+                outcome: { type: string, enum: [succeeded, failed] }
+      responses:
+        "200": { description: Payment result applied, content: { application/json: { schema: { $ref: "#/components/schemas/Booking" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /demo/guide:
+    get:
+      tags: [demo]
+      summary: "What a visitor can try on the demo, for the demo guide page"
+      description: "Read-only. Every value comes from today's seed: the sample booking to look up, the dates a room type is sold out, and a stay to try booking."
+      parameters:
+        - { $ref: "#/components/parameters/AcceptLanguage" }
+      responses:
+        "200": { description: Demo guide, content: { application/json: { schema: { $ref: "#/components/schemas/DemoGuide" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+components:
+  parameters:
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 16, maxLength: 128 } }
+    AcceptLanguage: { name: Accept-Language, in: header, schema: { type: string, example: th } }
+  responses:
+    Problem:
+      description: RFC 9457 problem
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code:
+          type: string
+          enum:
+            - ROOM_SOLD_OUT
+            - QUOTE_EXPIRED
+            - HOLD_EXPIRED
+            - RESTRICTION_MIN_LOS
+            - RESTRICTION_MAX_LOS
+            - RESTRICTION_CTA
+            - RESTRICTION_CTD
+            - RESTRICTION_CLOSED
+            - OCCUPANCY_EXCEEDED
+            - IDEMPOTENCY_KEY_REUSED
+            - INVALID_STATE_TRANSITION
+            - VALIDATION_ERROR
+            - NOT_FOUND
+            - RATE_LIMITED
+    Money:
+      type: object
+      required: [amount_minor, currency]
+      properties:
+        amount_minor: { type: integer, description: "Minor units (satang). Never a float." }
+        currency: { type: string, example: THB }
+    I18nText:
+      type: object
+      additionalProperties: { type: string }
+      example: { th: "พูลวิลล่า", en: "Pool Villa" }
+    Property:
+      type: object
+      required: [name, location, timezone, currency, check_in_time, check_out_time, star_rating, geo, contact, facilities, nearby, today]
+      properties:
+        today: { type: string, format: date, description: "D0 in property time" }
+        name: { type: string }
+        timezone: { type: string, example: Asia/Bangkok }
+        currency: { type: string }
+        check_in_time: { type: string, example: "14:00" }
+        check_out_time: { type: string, example: "12:00" }
+        contact: { type: object, properties: { phone: { type: string }, email: { type: string }, address: { type: string } } }
+        location: { type: string }
+        star_rating: { type: integer }
+        geo: { type: object, properties: { lat: { type: number }, lng: { type: number } } }
+        facilities: { type: array, items: { type: object, properties: { key: { type: string }, name: { type: string } } } }
+        nearby:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              travel_minutes: { type: integer }
+              mode: { type: string, enum: [car, boat, walk] }
+              kind: { type: string, enum: [airport, beach, island, town] }
+        location_media:
+          description: "Picture for the location section (an illustrated map, or a view photo until one exists)"
+          oneOf: [{ $ref: "#/components/schemas/Media" }, { type: "null" }]
+        contact_media:
+          description: "Picture for the contact page (the reception, or a resort photo until one exists)"
+          oneOf: [{ $ref: "#/components/schemas/Media" }, { type: "null" }]
+        dining_media:
+          description: "Banner picture for the dining page"
+          oneOf: [{ $ref: "#/components/schemas/Media" }, { type: "null" }]
+        page_media:
+          description: "Pictures for named page slots (faq_hero, faq_help); a slot without a picture is left out"
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/Media" }
+    RoomType:
+      type: object
+      required: [slug, name, tagline, description, size_sqm, view, view_key, bed_config, max_adults, max_children, max_occupancy, amenities, featured, from_price, rate_plans, media]
+      properties:
+        slug: { type: string, example: pool-villa }
+        name: { type: string }
+        tagline: { type: string }
+        description: { type: string }
+        size_sqm: { type: integer, example: 120 }
+        view: { type: string, example: "Private pool, garden" }
+        view_key: { type: string, enum: [garden, ocean, pool_garden] }
+        bed_config: { type: string, example: King }
+        max_adults: { type: integer }
+        max_children: { type: integer }
+        max_occupancy: { type: integer, example: 3 }
+        amenities: { type: array, items: { type: string } }
+        featured: { type: boolean }
+        from_price:
+          description: "Lowest sellable best-available (flexible) nightly incl. taxes over the next 30 days; null if sold out"
+          oneOf: [{ $ref: "#/components/schemas/Money" }, { type: "null" }]
+        rate_plans:
+          type: array
+          items:
+            type: object
+            required: [code, name, meal_plan, refundable]
+            properties:
+              code: { type: string }
+              name: { type: string }
+              meal_plan: { type: string, enum: [room_only, breakfast] }
+              refundable: { type: boolean }
+        media: { type: array, items: { $ref: "#/components/schemas/Media" } }
+    TaxLine:
+      type: object
+      required: [code, label, amount_minor]
+      properties:
+        code: { type: string, example: SERVICE_10 }
+        label: { type: string }
+        amount_minor: { type: integer }
+    PenaltyStage:
+      type: object
+      required: [penalty_minor, kind]
+      properties:
+        until: { type: [string, "null"], format: date-time }
+        penalty_minor: { type: integer }
+        kind: { type: string, enum: [free, one_night, full_stay] }
+    RatePlanRef:
+      type: object
+      required: [code, name, meal_plan, refundable, includes_label]
+      properties:
+        code: { type: string, example: FLEX_BB }
+        name: { type: string }
+        meal_plan: { type: string, enum: [room_only, breakfast] }
+        refundable: { type: boolean }
+        includes_label: { type: string, example: Breakfast included }
+    Offer:
+      type: object
+      required: [offer_id, room_type, rate_plan, rooms, nights, available_units, nightly, room_minor, taxes_fees, total_minor, cancellation, payment]
+      properties:
+        offer_id: { type: string, description: "Stay key; the engine re-prices from it and never trusts a client price" }
+        room_type: { $ref: "#/components/schemas/RoomType" }
+        rate_plan: { $ref: "#/components/schemas/RatePlanRef" }
+        rooms: { type: integer }
+        nights: { type: integer }
+        available_units: { type: integer, description: 'Real inventory. Only shown as "X left" when true (no dark patterns).' }
+        nightly: { type: array, items: { type: object, required: [date, amount_minor], properties: { date: { type: string, format: date }, amount_minor: { type: integer } } } }
+        room_minor: { type: integer, description: Room amount excluding service charge and VAT }
+        taxes_fees: { type: array, items: { $ref: "#/components/schemas/TaxLine" } }
+        total_minor: { type: integer }
+        cancellation: { $ref: "#/components/schemas/CancellationTerms" }
+        payment: { $ref: "#/components/schemas/PaymentTerms" }
+    CancellationTerms:
+      type: object
+      required: [kind, timeline]
+      properties:
+        kind: { type: string, enum: [free_until, penalty_now, non_refundable] }
+        free_until: { type: [string, "null"], format: date-time }
+        timeline: { type: array, items: { $ref: "#/components/schemas/PenaltyStage" } }
+    PaymentTerms:
+      type: object
+      required: [type, due_now_minor]
+      properties:
+        type: { type: string, enum: [full, deposit, pay_at_hotel] }
+        due_now_minor: { type: integer }
+    AvailabilityResponse:
+      type: object
+      required: [check_in, check_out, nights, adults, children, rooms, currency, offers, unavailable]
+      properties:
+        check_in: { type: string, format: date }
+        check_out: { type: string, format: date }
+        nights: { type: integer }
+        adults: { type: integer }
+        children: { type: integer }
+        rooms: { type: integer }
+        currency: { type: string }
+        offers: { type: array, items: { $ref: "#/components/schemas/Offer" } }
+        unavailable:
+          type: array
+          items:
+            type: object
+            required: [room_type_slug, reason, nearest_available]
+            properties:
+              room_type_slug: { type: string }
+              reason: { type: string, enum: [SOLD_OUT, RESTRICTED, OCCUPANCY_EXCEEDED] }
+              nearest_available:
+                type: array
+                description: Nearest available stays of the same length, priced by the engine
+                items:
+                  type: object
+                  required: [check_in, check_out, total_minor]
+                  properties:
+                    check_in: { type: string, format: date }
+                    check_out: { type: string, format: date }
+                    total_minor: { type: integer }
+    Extra:
+      type: object
+      required: [code, name, description, icon, unit, unit_amount_minor, quantity, amount_minor]
+      properties:
+        code: { type: string, example: airport_transfer }
+        name: { type: string }
+        description: { type: string }
+        icon: { type: string, enum: [car, coffee, gift] }
+        unit: { type: string, enum: [per_booking, per_room, per_adult_per_night] }
+        unit_amount_minor: { type: integer }
+        quantity: { type: integer }
+        amount_minor: { type: integer, description: "For this stay, incl. taxes" }
+    PriceLine:
+      type: object
+      required: [kind, code, label, quantity, amount_minor]
+      properties:
+        kind: { type: string, enum: [room, extra] }
+        code: { type: string }
+        label: { type: string }
+        quantity: { type: integer, description: "Nights for the room line, units for an extra" }
+        amount_minor: { type: integer, description: Excluding service charge and VAT }
+    Quote:
+      type: object
+      required: [quote_id, offer, extras, lines, taxes_fees, total_minor, currency, payment, expires_at, price_hash]
+      properties:
+        quote_id: { type: string }
+        offer: { $ref: "#/components/schemas/Offer" }
+        extras: { type: array, items: { $ref: "#/components/schemas/Extra" } }
+        lines: { type: array, items: { $ref: "#/components/schemas/PriceLine" } }
+        taxes_fees: { type: array, items: { $ref: "#/components/schemas/TaxLine" } }
+        total_minor: { type: integer }
+        currency: { type: string }
+        payment: { $ref: "#/components/schemas/PaymentTerms" }
+        expires_at: { type: string, format: date-time }
+        price_hash: { type: string }
+    Hold:
+      type: object
+      required: [hold_id, status, expires_at, quote]
+      properties:
+        hold_id: { type: string }
+        status: { type: string, enum: [active, converted, released, expired] }
+        expires_at: { type: string, format: date-time }
+        booking_code: { type: [string, "null"] }
+        quote: { $ref: "#/components/schemas/Quote" }
+    GuestInput:
+      type: object
+      required: [first_name, last_name, email, country]
+      properties:
+        first_name: { type: string, minLength: 1, maxLength: 100 }
+        last_name: { type: string, minLength: 1, maxLength: 100 }
+        email: { type: string, maxLength: 254 }
+        phone: { type: [string, "null"], maxLength: 40 }
+        country: { type: string, pattern: "^[A-Z]{2}$", description: ISO 3166-1 alpha-2 }
+        language: { type: [string, "null"] }
+        marketing_consent: { type: boolean, default: false }
+    Booking:
+      type: object
+      description: Output schema only. Guests cannot set status or totals (OWASP API3).
+      required: [code, status, payment_status, payment_method, check_in, check_out, nights, adults, children, rooms, room_type, rate_plan, guest, lines, taxes_fees, total_minor, currency, extras, paid_minor, refunded_minor, special_requests, cancellation, channel, booked_at, is_demo]
+      properties:
+        code: { type: string, example: HZN-7K3Q9P }
+        status: { type: string, enum: [held, pending_payment, confirmed, failed, expired, cancelled, checked_in, checked_out, no_show] }
+        payment_status: { type: string, enum: [pending, paid, failed, refunded] }
+        payment_method: { type: string, enum: [promptpay, card, channel, cash] }
+        check_in: { type: string, format: date }
+        check_out: { type: string, format: date }
+        nights: { type: integer }
+        adults: { type: integer }
+        children: { type: integer }
+        rooms: { type: integer }
+        room_type: { type: object, required: [slug, name], properties: { slug: { type: string }, name: { type: string } } }
+        rate_plan: { $ref: "#/components/schemas/RatePlanRef" }
+        guest:
+          type: object
+          required: [first_name, last_name, email_masked, country]
+          properties:
+            first_name: { type: string }
+            last_name: { type: string }
+            email_masked: { type: string }
+            country: { type: string }
+        lines: { type: array, items: { $ref: "#/components/schemas/PriceLine" } }
+        taxes_fees: { type: array, items: { $ref: "#/components/schemas/TaxLine" } }
+        total_minor: { type: integer }
+        currency: { type: string }
+        extras: { type: array, items: { type: object, required: [code, name, quantity, amount_minor], properties: { code: { type: string }, name: { type: string }, quantity: { type: integer }, amount_minor: { type: integer } } } }
+        paid_minor: { type: integer }
+        refunded_minor: { type: integer }
+        special_requests:
+          type: object
+          required: [options]
+          properties:
+            options: { type: array, items: { type: string } }
+            note: { type: [string, "null"] }
+        cancellation:
+          type: object
+          required: [timeline, can_cancel]
+          properties:
+            timeline: { type: array, items: { $ref: "#/components/schemas/PenaltyStage" } }
+            can_cancel: { type: boolean }
+            blocked_reason: { type: [string, "null"], enum: [channel, status, arrived, sample, null] }
+        channel: { type: string }
+        booked_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time, description: When an unpaid booking releases its rooms }
+        cancelled_at: { type: [string, "null"], format: date-time }
+        is_demo: { type: boolean }
+        access_token: { type: string, description: "Only on creation or when opened with the email: the magic-link secret" }
+    Media:
+      type: object
+      required: [key, alt, tags]
+      properties:
+        key: { type: string, description: "Stable id, e.g. room/pool-villa/1" }
+        url: { type: [string, "null"], description: "null until a licensed image exists" }
+        alt: { type: string }
+        tags: { type: array, items: { type: string } }
+        width: { type: [integer, "null"] }
+        height: { type: [integer, "null"] }
+    ContentOffer:
+      type: object
+      required: [slug, title, summary, body, perks, valid_to, rate_plan_code, terms, featured, media]
+      properties:
+        slug: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        body: { type: string }
+        perks:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              label: { type: string }
+              media:
+                description: Optional photo for this perk. Null when the offer page should show the perk icon instead.
+                oneOf: [{ $ref: "#/components/schemas/Media" }, { type: "null" }]
+        valid_to: { type: [string, "null"], format: date }
+        rate_plan_code: { type: [string, "null"] }
+        terms: { type: string }
+        featured: { type: boolean }
+        media: { type: array, items: { $ref: "#/components/schemas/Media" } }
+    Venue:
+      type: object
+      required: [slug, name, cuisine, description, hours, dress_code, media]
+      properties:
+        slug: { type: string }
+        name: { type: string }
+        cuisine: { type: string }
+        description: { type: string }
+        hours: { type: object, required: [open, close], properties: { open: { type: string, example: "06:30" }, close: { type: string, example: "22:30" } } }
+        dress_code: { type: [string, "null"] }
+        media: { type: array, items: { $ref: "#/components/schemas/Media" } }
+    Experience:
+      type: object
+      required: [slug, name, category, description, duration_minutes, featured, media]
+      properties:
+        slug: { type: string }
+        name: { type: string }
+        category: { type: string, enum: [spa, excursion, dining, culture, family] }
+        description: { type: string }
+        duration_minutes: { type: [integer, "null"] }
+        featured: { type: boolean }
+        media: { type: array, items: { $ref: "#/components/schemas/Media" } }
+    Faq:
+      type: object
+      required: [question, answer, category]
+      properties:
+        question: { type: string }
+        answer: { type: string, description: "Placeholders like {check_in_time} are filled from property data by the API" }
+        category: { type: string }
+    Review:
+      type: object
+      required: [author_name, country, rating, title, body, stayed_on, is_sample]
+      properties:
+        country: { type: string, description: ISO 3166-1 alpha-2 }
+        author_name: { type: string }
+        rating: { type: integer, minimum: 1, maximum: 5 }
+        title: { type: string }
+        body: { type: string }
+        stayed_on: { type: string, description: YYYY-MM }
+        is_sample: { type: boolean, description: 'Demo reviews are samples and must be labelled; never "verified"' }
+    AriBulkEdit:
+      type: object
+      required: [from, to, weekdays, room_type_slugs]
+      properties:
+        from: { type: string, format: date }
+        to: { type: string, format: date, description: "Inclusive, as typed in the panel" }
+        weekdays: { type: array, minItems: 1, maxItems: 7, items: { type: integer, minimum: 1, maximum: 7 }, description: "ISO weekday, 1 = Monday" }
+        room_type_slugs: { type: array, minItems: 1, items: { type: string } }
+        rate_plan_code: { type: string, description: "Plan the price applies to; defaults to the parent rate (FLEX_BB). Derived plans follow the parent." }
+        price_minor: { type: integer, minimum: 0 }
+        rooms_to_sell: { type: integer, minimum: 0 }
+        min_los: { type: integer, minimum: 1 }
+        cta: { type: boolean }
+        stop_sell: { type: boolean }
+
+    # ------------------------------------------------------------ admin (show mode)
+    DemoGuide:
+      type: object
+      required: [today, try_stay, sold_out, sample_booking]
+      properties:
+        today: { type: string, format: date }
+        try_stay:
+          description: A stay with rooms on sale, to walk through booking
+          type: object
+          required: [check_in, check_out, adults]
+          properties:
+            check_in: { type: string, format: date }
+            check_out: { type: string, format: date }
+            adults: { type: integer, minimum: 1 }
+        sold_out:
+          description: Dates on which every room of this type is taken, so search shows the nearest free dates
+          type: object
+          required: [room_type, check_in, check_out, adults]
+          properties:
+            room_type: { $ref: "#/components/schemas/RoomTypeRef" }
+            check_in: { type: string, format: date }
+            check_out: { type: string, format: date }
+            adults: { type: integer, minimum: 1 }
+        sample_booking:
+          description: A made-up booking to open in Manage booking (made-up guest, example.com email)
+          type: object
+          required: [code, email]
+          properties:
+            code: { type: string }
+            email: { type: string }
+    RoomTypeRef:
+      type: object
+      required: [slug, name]
+      properties: { slug: { type: string }, name: { type: string } }
+    ChannelKey: { type: string, enum: [direct, booking_com, agoda, expedia, phone] }
+    ChannelRef:
+      type: object
+      required: [key, name]
+      properties: { key: { $ref: "#/components/schemas/ChannelKey" }, name: { type: string } }
+    BookingStatus: { type: string, enum: [pending, confirmed, in_house, checked_out, cancelled, no_show] }
+    PaymentStatus: { type: string, enum: [paid, pending, failed, refunded] }
+    AdminBookingRow:
+      type: object
+      required: [code, guest, country, check_in, check_out, nights, adults, children, room_type, room, channel, total, payment_status, status, booked_at]
+      properties:
+        code: { type: string }
+        guest: { type: string }
+        country: { type: string }
+        check_in: { type: string, format: date }
+        check_out: { type: string, format: date }
+        nights: { type: integer }
+        adults: { type: integer }
+        children: { type: integer }
+        room_type: { $ref: "#/components/schemas/RoomTypeRef" }
+        room: { type: [string, "null"] }
+        channel: { $ref: "#/components/schemas/ChannelRef" }
+        total: { $ref: "#/components/schemas/Money" }
+        payment_status: { $ref: "#/components/schemas/PaymentStatus" }
+        status: { $ref: "#/components/schemas/BookingStatus" }
+        booked_at: { type: string, format: date-time }
+    AdminBookingPage:
+      type: object
+      required: [items, total, page, per_page, views, presets]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AdminBookingRow" } }
+        total: { type: integer }
+        page: { type: integer }
+        per_page: { type: integer }
+        views:
+          type: object
+          required: [all, arrivals, departures, in_house]
+          properties: { all: { type: integer }, arrivals: { type: integer }, departures: { type: integer }, in_house: { type: integer } }
+        presets:
+          type: object
+          required: [arriving_week, pending_payment, cancelled]
+          properties: { arriving_week: { type: integer }, pending_payment: { type: integer }, cancelled: { type: integer } }
+    AdminBookingDetail:
+      allOf:
+        - { $ref: "#/components/schemas/AdminBookingRow" }
+        - type: object
+          required: [email_masked, phone_masked, rate_plan, breakdown, payment, special_request, cancellation, cancelled_at, timeline]
+          properties:
+            email_masked: { type: string, description: Personal data is masked on screen }
+            phone_masked: { type: string }
+            rate_plan: { type: object, required: [code, name], properties: { code: { type: string }, name: { type: string } } }
+            breakdown:
+              type: object
+              required: [room_minor, extras_minor, taxes, total_minor, currency]
+              properties:
+                room_minor: { type: integer }
+                extras_minor: { type: integer, description: "Extras booked on the guest site, excluding service charge and VAT" }
+                taxes: { type: array, items: { type: object, required: [code, label, amount_minor], properties: { code: { type: string }, label: { type: string }, amount_minor: { type: integer } } } }
+                total_minor: { type: integer }
+                currency: { type: string }
+            payment:
+              type: object
+              required: [status, method, amount_minor, link_expires_at]
+              properties:
+                status: { $ref: "#/components/schemas/PaymentStatus" }
+                method: { type: string, enum: [promptpay, card, channel, cash] }
+                amount_minor: { type: integer }
+                link_expires_at: { type: [string, "null"], format: date-time }
+            special_request: { type: [string, "null"] }
+            cancellation:
+              type: object
+              required: [refundable, free_until, penalty_minor]
+              properties:
+                refundable: { type: boolean }
+                free_until: { type: [string, "null"], format: date-time }
+                penalty_minor: { type: integer, description: Charged when cancelled after free_until (or at any time when not refundable) }
+            cancelled_at: { type: [string, "null"], format: date-time }
+            timeline:
+              type: array
+              items:
+                type: object
+                required: [kind, at]
+                properties:
+                  kind: { type: string, enum: [held, received_from_channel, payment_failed, payment_link_sent, payment_succeeded, confirmed, confirmation_sent, cancelled, refunded, checked_in, checked_out, no_show] }
+                  at: { type: string, format: date-time }
+    ChangeNumber:
+      type: object
+      required: [delta_pct]
+      properties:
+        amount_minor: { type: integer }
+        delta_pct: { type: [number, "null"], description: Versus the same days of last month }
+    AdminDashboard:
+      type: object
+      required: [today, now, currency, kpis, today_lists, forecast, attention, activity]
+      properties:
+        today: { type: string, format: date }
+        now: { type: string, format: date-time }
+        currency: { type: string }
+        kpis:
+          type: object
+          required: [occupancy_tonight, adr, revpar, revenue_mtd, period, channel_mix]
+          description: Room revenue excludes service charge and VAT; out-of-order rooms are not available rooms
+          properties:
+            occupancy_tonight:
+              type: object
+              required: [pct, occupied, available, total_rooms, delta_pp, compared_to]
+              properties:
+                pct: { type: number }
+                occupied: { type: integer }
+                available: { type: integer }
+                total_rooms: { type: integer }
+                delta_pp: { type: number, description: Percentage points versus the same night four weeks earlier }
+                compared_to: { type: string, format: date }
+            adr: { $ref: "#/components/schemas/ChangeNumber" }
+            revpar: { $ref: "#/components/schemas/ChangeNumber" }
+            revenue_mtd: { $ref: "#/components/schemas/ChangeNumber" }
+            period:
+              type: object
+              required: [from, to, compare_from, compare_to]
+              properties:
+                from: { type: string, format: date }
+                to: { type: string, format: date }
+                compare_from: { type: string, format: date }
+                compare_to: { type: string, format: date }
+            channel_mix:
+              type: object
+              required: [total_minor, items]
+              properties:
+                total_minor: { type: integer }
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [key, name, amount_minor, share_pct]
+                    properties:
+                      key: { $ref: "#/components/schemas/ChannelKey" }
+                      name: { type: string }
+                      amount_minor: { type: integer }
+                      share_pct: { type: number }
+        today_lists:
+          type: object
+          required: [arrivals, departures, in_house]
+          properties:
+            arrivals: { type: array, items: { $ref: "#/components/schemas/AdminBookingRow" } }
+            departures: { type: array, items: { $ref: "#/components/schemas/AdminBookingRow" } }
+            in_house: { type: array, items: { $ref: "#/components/schemas/AdminBookingRow" } }
+        forecast:
+          type: array
+          description: Booked occupancy plus average pickup of the last 90 nights at the same lead time
+          items:
+            type: object
+            required: [date, available, booked, booked_pct, forecast_pct, low_pct, high_pct]
+            properties:
+              date: { type: string, format: date }
+              available: { type: integer }
+              booked: { type: integer }
+              booked_pct: { type: number }
+              forecast_pct: { type: number }
+              low_pct: { type: number }
+              high_pct: { type: number }
+        attention:
+          type: array
+          items:
+            type: object
+            required: [kind]
+            properties:
+              kind: { type: string, enum: [sync_failed, sold_out, pending_payment] }
+              job: { $ref: "#/components/schemas/SyncJob" }
+              room_type: { $ref: "#/components/schemas/RoomTypeRef" }
+              from: { type: string, format: date }
+              to: { type: string, format: date, description: Exclusive }
+              count: { type: integer }
+              codes: { type: array, items: { type: string } }
+        activity:
+          type: array
+          items:
+            type: object
+            required: [kind, at, booking]
+            properties:
+              kind: { type: string, enum: [booked, cancelled] }
+              at: { type: string, format: date-time }
+              booking: { $ref: "#/components/schemas/AdminBookingRow" }
+    AriGrid:
+      type: object
+      required: [today, currency, days, rate_plans, room_types]
+      properties:
+        today: { type: string, format: date }
+        currency: { type: string }
+        days: { type: array, items: { type: string, format: date } }
+        rate_plans:
+          type: array
+          items: { type: object, required: [code, name, derived], properties: { code: { type: string }, name: { type: string }, derived: { type: boolean } } }
+        room_types:
+          type: array
+          items:
+            type: object
+            required: [slug, name, size_sqm, units, media, rooms_to_sell, sold, held, out_of_order, stop_sell, min_stay, rates]
+            properties:
+              slug: { type: string }
+              name: { type: string }
+              size_sqm: { type: integer }
+              units: { type: integer }
+              media: { oneOf: [{ $ref: "#/components/schemas/Media" }, { type: "null" }] }
+              rooms_to_sell: { type: array, items: { type: integer } }
+              sold: { type: array, items: { type: integer } }
+              held: { type: array, items: { type: integer } }
+              out_of_order: { type: array, items: { type: integer } }
+              stop_sell: { type: array, items: { type: boolean } }
+              min_stay: { type: array, items: { type: integer } }
+              rates: { type: object, additionalProperties: { type: array, items: { type: integer } }, description: "Per rate plan code, nightly incl. taxes" }
+    AriPreview:
+      type: object
+      required: [nights, first_night, last_night, room_types, changes, total_cells, warnings, warning_count, saved]
+      properties:
+        nights: { type: integer }
+        first_night: { type: [string, "null"], format: date }
+        last_night: { type: [string, "null"], format: date }
+        room_types: { type: integer }
+        changes:
+          type: object
+          required: [price, derived_price, rooms_to_sell, min_stay, close_to_arrival, stop_sell]
+          properties:
+            price: { type: integer }
+            derived_price: { type: integer }
+            rooms_to_sell: { type: integer }
+            min_stay: { type: integer }
+            close_to_arrival: { type: integer }
+            stop_sell: { type: integer }
+        total_cells: { type: integer }
+        warnings:
+          type: array
+          items:
+            type: object
+            required: [kind, room_type, date, max, name]
+            properties:
+              kind: { type: string, enum: [above_free_rooms] }
+              room_type: { type: string }
+              date: { type: string, format: date }
+              max: { type: integer }
+              name: { type: string }
+        warning_count: { type: integer }
+        saved: { type: boolean }
+    DateRange:
+      type: object
+      required: [from, to]
+      properties: { from: { type: string, format: date }, to: { type: string, format: date } }
+    TapeChart:
+      type: object
+      required: [from, to, today, groups]
+      properties:
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        today: { type: string, format: date }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [slug, name, rooms]
+            properties:
+              slug: { type: string }
+              name: { type: string }
+              rooms:
+                type: array
+                items:
+                  type: object
+                  required: [number, blocks]
+                  properties:
+                    number: { type: string }
+                    blocks:
+                      type: array
+                      items:
+                        type: object
+                        required: [kind, code, guest, start, end, nights, status, channel, movable]
+                        properties:
+                          kind: { type: string, enum: [booking, out_of_order] }
+                          code: { type: [string, "null"] }
+                          guest: { type: [string, "null"] }
+                          start: { type: string, format: date }
+                          end: { type: string, format: date }
+                          nights: { type: integer }
+                          status: { type: string }
+                          channel: { type: [string, "null"], enum: [direct, ota, phone, null] }
+                          movable: { type: boolean }
+    RoomMoveSuggestions:
+      type: object
+      required: [suggestions, saved]
+      properties:
+        saved: { type: boolean }
+        suggestions:
+          type: array
+          items:
+            type: object
+            required: [room_type, moves, longest_before, longest_after, slot]
+            properties:
+              room_type: { $ref: "#/components/schemas/RoomTypeRef" }
+              moves:
+                type: array
+                items:
+                  type: object
+                  required: [code, guest, from_room, to_room, check_in, check_out]
+                  properties:
+                    code: { type: string }
+                    guest: { type: string }
+                    from_room: { type: string }
+                    to_room: { type: string }
+                    check_in: { type: string, format: date }
+                    check_out: { type: string, format: date }
+              longest_before: { type: integer, description: Longest continuous free nights before the moves }
+              longest_after: { type: integer }
+              slot:
+                type: object
+                required: [room, from, to]
+                properties: { room: { type: string }, from: { type: [string, "null"], format: date }, to: { type: [string, "null"], format: date } }
+    ChannelStatus:
+      type: object
+      required: [key, name, kind, simulated, status, last_sync_at, mapped, room_types, failed]
+      properties:
+        key: { $ref: "#/components/schemas/ChannelKey" }
+        name: { type: string }
+        kind: { type: string, enum: [direct, ota] }
+        simulated: { type: boolean }
+        status: { type: string, enum: [connected, disconnected] }
+        last_sync_at: { type: [string, "null"], format: date-time }
+        mapped: { type: integer }
+        room_types: { type: integer }
+        failed: { type: integer }
+    SyncJob:
+      type: object
+      required: [id, at, channel, kind, room_type, status, latency_ms, attempts, max_attempts, next_retry_at]
+      properties:
+        id: { type: string }
+        at: { type: string, format: date-time }
+        channel: { $ref: "#/components/schemas/ChannelRef" }
+        kind: { type: string, enum: [availability, rate, reservation] }
+        room_type: { oneOf: [{ $ref: "#/components/schemas/RoomTypeRef" }, { type: "null" }], description: null = all room types }
+        status: { type: string, enum: [success, failed] }
+        latency_ms: { type: [integer, "null"] }
+        attempts: { type: integer }
+        max_attempts: { type: integer }
+        next_retry_at: { type: [string, "null"], format: date-time }
+    SyncJobPage:
+      type: object
+      required: [items, total, page, per_page, counts]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/SyncJob" } }
+        total: { type: integer }
+        page: { type: integer }
+        per_page: { type: integer }
+        counts:
+          type: object
+          required: [all, availability, rate, reservation]
+          properties: { all: { type: integer }, availability: { type: integer }, rate: { type: integer }, reservation: { type: integer } }
+    OtaSimulation:
+      type: object
+      required: [result]
+      properties:
+        result: { type: string, enum: [confirmed, sold_out, out_of_range] }
+        channel: { $ref: "#/components/schemas/ChannelRef" }
+        nights: { type: integer }
+        total: { $ref: "#/components/schemas/Money" }
+        available_before: { type: integer }
+        available_after: { type: integer }
+        sold_out_nights: { type: array, items: { type: string, format: date } }
+        pushed_to: { type: array, items: { type: string } }
+        saved: { type: boolean }
